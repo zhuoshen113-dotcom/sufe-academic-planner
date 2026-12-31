@@ -32,3 +32,6 @@ __pycache__/
 *.log
 *.sqlite
 *.db
+*.jsonl
+*.ndjson
+campus/

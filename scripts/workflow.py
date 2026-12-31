@@ -151,7 +151,7 @@ def matches(posts, results):
 
 def parse(args):
     p = argparse.ArgumentParser(
-        description="上财学业与选课规划，输出 JSON。子命令 init、portal、doctor、sync。"
+        description="上财学业与选课规划，输出 JSON。子命令 init、portal、search、crawl、latest、doctor、sync。"
     )
     p.add_argument("--workspace", type=Path, help="本地个人目录，每人每学期一份")
     p.add_argument("--plan", type=Path, help="培养计划 CSV、TSV 或 JSON")
@@ -186,6 +186,12 @@ def parse(args):
         "--refresh-posts", action="store_true", help="查询近 30 天校圈列表，限本次响应"
     )
     p.add_argument("--refresh", action="store_true", help="同时尝试更新锐评、校圈")
+    p.add_argument("--campus", action="store_true", help="在教师对比中联查本机校圈库")
+    p.add_argument("--campus-dir", type=Path, help="单独指定已有校圈库的个人目录")
+    p.add_argument(
+        "--history", action="store_true", help="按需下载、校验并联查上财公开历史库"
+    )
+    p.add_argument("--history-file", type=Path, help="从本机原始历史 CSV 建库并联查")
     p.add_argument("--post-pages", type=int, choices=(1, 2, 3), default=1)
     p.add_argument(
         "--snapshot", type=Path, help="个人版 ZIP，仅在本机读取课表及师评快照"
@@ -221,6 +227,7 @@ def parse(args):
         p.error("学分上限应为正数")
     if a.base is not None and a.enrolled:
         p.error("--base 和 --enrolled 只能指定一个")
+    a.campus = bool(a.campus or a.campus_dir or a.history or a.history_file)
     if a.refresh:
         a.refresh_posts = a.refresh_ratings = True
     a.want = [c for v in a.want for c in ids(v)]
@@ -234,6 +241,7 @@ def parse(args):
         or a.refresh_ratings
         or a.ratings
         or a.wechat
+        or a.campus
     ):
         p.error("请提供 --query 查询课程或 --teacher 指定教师全名")
     if a.only == "audit" and (a.teacher or a.query or a.scope or a.after):
@@ -302,6 +310,10 @@ def add_reviews(result, a, timetable):
     )
     if not any(groups.values()):
         return
+    if a.campus or a.refresh_posts:
+        from campus import link_reviews
+
+        link_reviews(result, groups, a, timetable.data if timetable else PUBLIC_DATA)
     if a.wechat:
         result["微信检索单"] = wechat_search(groups)
     if a.posts or a.notes or a.refresh_posts:
@@ -315,9 +327,9 @@ def add_reviews(result, a, timetable):
         if a.posts:
             result["校圈"] = local_clues(a.posts, groups)
         if a.refresh_posts:
-            from dora import refresh
+            from dora import collect
 
-            meta, posts = refresh(a.post_pages)
+            meta, posts = collect(pages=a.post_pages, feed="postlist")
             result["校圈本次查询"] = meta
             if meta["ok"]:
                 meta.update(matches(posts, groups))
@@ -342,6 +354,28 @@ def calculate(a, tmp):
         result = {}
         add_reviews(result, a, None)
         return result
+    if (
+        a.campus
+        and a.query
+        and not (
+            a.offerings
+            or a.snapshot
+            or a.scope
+            or a.want
+            or a.add
+            or a.remove
+            or a.teacher
+            or a.after
+            or a.grades
+            or a.posts
+            or a.notes
+            or a.refresh_ratings
+        )
+        and a.only in ("teachers", "full")
+    ):
+        from campus import keyword_fallback
+
+        return keyword_fallback(a)
     profile = json.loads(a.profile.read_text(encoding="utf-8-sig")) if a.profile else {}
     if not isinstance(profile, dict) or set(profile) - {
         "direction",
@@ -398,7 +432,7 @@ def calculate(a, tmp):
             or a.after
         ):
             raise ValueError(
-                "未提供开课表。请用 --offerings 导入班次并指定 --term，或用 --teacher 按教师全名查评价。"
+                "未提供开课表。请用 --offerings 和 --term 导入班次，或用 --teacher 查教师全名。校圈关键词可用 search 子命令。"
             )
         result = {
             "毕业与学位": audit_result,
@@ -457,6 +491,18 @@ def main(args):
 
         return portal(args[1:])
     try:
+        if args and args[0] == "crawl":
+            from campus import crawl
+
+            return crawl(args[1:])
+        if args and args[0] == "latest":
+            from campus import latest
+
+            return latest(args[1:])
+        if args and args[0] in ("search", "dora", "校圈"):
+            from campus import main as campus_main
+
+            return campus_main(args[1:])
         if args and args[0] == "init":
             p = argparse.ArgumentParser(
                 description="在仓库外建立个人目录，不覆盖已有配置"
@@ -470,7 +516,14 @@ def main(args):
             p.add_argument(
                 "--online", action="store_true", help="尝试访问规则及一页公开列表"
             )
-            result = doctor(p.parse_args(args[1:]).online)
+            p.add_argument(
+                "--feed",
+                choices=["postlist", "classic"],
+                default="postlist",
+                help="诊断新版或旧版列表",
+            )
+            opts = p.parse_args(args[1:])
+            result = doctor(opts.online, feed=opts.feed)
         else:
             result = run(parse(args))
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))

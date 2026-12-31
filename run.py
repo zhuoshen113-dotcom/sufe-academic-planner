@@ -15,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.robotparser import RobotFileParser
 
 from doraspider.core import DEFAULT_TERMS, DETAIL, HOST, Problem, Scan, decode
+from doraspider.fresh import ORIGIN
 from doraspider.storage import load, save, summary
 
 AGENT = "DoraLatest/1.0"
@@ -76,7 +77,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self):
+    def __init__(self, host=HOST):
+        if host not in (HOST, ORIGIN):
+            raise Problem("数据源无效")
+        self.host = host
         self.open = build_opener(NoRedirect()).open
         self.last = None
         self.delay = 2.0
@@ -84,7 +88,7 @@ class Client:
         self.disallowed = []
 
     def read(self, url):
-        if not url.startswith(HOST + "/"):
+        if not url.startswith(self.host + "/"):
             raise Problem("地址不属于数据源。")
         if self.last is not None:
             time.sleep(max(0, self.delay - (time.monotonic() - self.last)))
@@ -116,7 +120,7 @@ class Client:
     def check_policy(self):
         self.policy = None
         self.disallowed.clear()
-        raw = self.read(HOST + "/robots.txt")
+        raw = self.read(self.host + "/robots.txt")
         policy = RobotFileParser()
         if raw is None:
             policy.parse([])
@@ -180,10 +184,12 @@ class Client:
 
     def fetch(self, url):
         if (
-            self.policy is None
+            not url.startswith(self.host + "/")
+            or self.policy is None
             or not self.policy.can_fetch(AGENT, url)
             or any(
-                fnmatchcase(unquote(url[len(HOST) :]), rule) for rule in self.disallowed
+                fnmatchcase(unquote(url[len(self.host) :]), rule)
+                for rule in self.disallowed
             )
         ):
             raise AccessProblem("policy_denied", "站点未允许访问该路径，已停止。")

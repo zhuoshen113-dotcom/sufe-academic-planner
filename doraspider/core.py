@@ -36,24 +36,81 @@ def hits(post, words):
     )
 
 
+# Keep short course codes searchable. Remove common contact forms before storage.
+_LINK = re.compile(
+    r"https?://[^\s，。！？、]+|[a-z0-9._%+-]{1,80}@[a-z0-9.-]{1,128}\.[a-z]{2,18}",
+    re.I,
+)
+_CONTACT = re.compile(
+    r"(?:微信号?|vx|v信|加微|qq号?|联系方式|联系我|加群|群号|wechat|wx)"
+    r"\s*[:：=号]?\s*[A-Za-z0-9_-]{5,}",
+    re.I,
+)
+_PHONE = re.compile(
+    r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?!\d)|(?<!\d)\d{7,}[xX]?(?!\d)"
+)
+_HANDLE = re.compile(r"(?<![A-Za-z0-9])@[\w.-]{2,32}")
+_CONTROLS = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_OPAQUE = re.compile(r"(?:[a-zA-Z0-9+/_-]{32,}={0,2})")
+_DANGEROUS = (
+    "isfee",
+    "is_fee",
+    "isFee",
+    "private",
+    "is_private",
+    "isPrivate",
+    "deleted",
+    "isDeleted",
+    "is_deleted",
+    "isHidden",
+    "hidden",
+    "is_hidden",
+    "paywall",
+    "isPaid",
+    "needLogin",
+    "isEncrypted",
+    "encrypted",
+    "risky",
+    "受限",
+    "已删除",
+    "已隐藏",
+    "付费",
+    "私密",
+    "仅本人可见",
+    "是否删除",
+    "是否私密",
+    "是否付费",
+    "need_login",
+    "needVerify",
+    "needCaptcha",
+    "requireLogin",
+    "require_login",
+    "isPay",
+    "is_pay",
+    "is_delete",
+    "isDelete",
+)
+
+
 def clean(value):
     if not isinstance(value, str):
         return ""
-    value = re.sub(
-        r"https?://[^\s]+|[\w.+-]+@[\w.-]+\.[\w-]+",
-        "[链接或邮箱]",
-        value,
-        flags=re.IGNORECASE,
-    )
-    value = re.sub(
-        r"(?i)(?:微信号?|vx|v信|加微|qq号?)\s*[:：=]?\s*[A-Za-z0-9_-]{5,}",
-        "[联系方式]",
-        value,
-    )
-    value = re.sub(
-        r"(?<!\d)1[3-9]\d(?:[ -]?\d){8}(?!\d)|(?<!\d)\d{7,}(?!\d)", "[号码]", value
-    )
-    return value.replace("\x00", "").strip()
+    # Normalize full-width contact digits, without changing course titles or punctuation.
+    value = _CONTROLS.sub("", value).strip()
+    if not value or _OPAQUE.fullmatch(value):
+        return ""
+    value = value.translate(_WIDTH)
+    if "@" in value or "://" in value:
+        value = _LINK.sub("[链接或邮箱]", value)
+    value = _CONTACT.sub("[联系方式]", value)
+    value = _PHONE.sub("[号码]", value)
+    value = _HANDLE.sub("[提及]", value)
+    return _OPAQUE.sub("[长标识]", value).strip()
+
+
+_WIDTH = str.maketrans("０１２３４５６７８９＠", "0123456789@")
 
 
 def integer(v):
@@ -82,6 +139,34 @@ def display(ts):
     return datetime.fromtimestamp(ts, CN).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
 
 
+def failed_response(doc):
+    """A failed envelope can still include a previously cached list."""
+    message = " ".join(
+        str(doc.get(k, "")) for k in ("msg", "message", "error", "errmsg")
+    )
+    return (
+        any(
+            str(doc.get(key, "")).strip().casefold()
+            in {"0", "false", "no", "failed", "error"}
+            for key in ("success", "ok")
+        )
+        or any(
+            re.fullmatch(
+                r"(?:-\d+|[345]\d\d|[45]\d{3,})", str(doc.get(key, "")).strip()
+            )
+            for key in ("code", "status", "statusCode", "status_code")
+        )
+        or str(doc.get("errcode", "")).strip() not in ("", "0")
+        or bool(
+            re.search(
+                r"登录|验证码|无权限|限制访问|频繁|限流|未授权|captcha|unauthorized|forbidden|too many requests|sign in|log[ -]?in required|access denied",
+                message,
+                re.IGNORECASE,
+            )
+        )
+    )
+
+
 def decode(body):
     try:
         doc = json.loads(body.decode("utf-8-sig"))
@@ -89,34 +174,55 @@ def decode(body):
         raise Problem("响应不是可用的 JSON，可能是登录页、验证页或格式变化。") from exc
     if not isinstance(doc, dict):
         raise Problem("返回内容不是 JSON 对象。")
-    message = " ".join(
-        str(doc.get(k, "")) for k in ("msg", "message", "error", "errmsg")
-    )
-    if (
-        doc.get("success") is False
-        or str(doc.get("code", "")) in {"401", "403", "429", "-1"}
-        or re.search(
-            r"登录|验证码|无权限|限制访问|频繁|captcha|unauthorized|forbidden|too many requests|sign in",
-            message,
-            re.IGNORECASE,
-        )
-    ):
+    if failed_response(doc):
         raise Problem("平台要求登录、验证、限流或返回错误，已停止。")
+    if not in_scope(doc):
+        raise Problem("响应标记非上财或受限，已停止。")
     if not isinstance(doc.get("data"), dict):
         raise Problem("返回内容没有可直接读取的 data 对象，已停止。")
+    if failed_response(doc["data"]):
+        raise Problem("数据中出现验证提示或错误状态，已停止。")
     return doc["data"]
 
 
-def in_scope(row):
-    school = row.get("school_id", row.get("schoolId", row.get("scId")))
-    # The SUFE list is explicitly scoped by scId. Some versions omit school_id.
-    return (school is None or integer(school) == 16) and not any(
-        str(row.get(k, 0)).lower() in {"true", "1"}
-        for k in ("isfee", "is_private", "deleted", "isDeleted", "isHidden")
+def public_row(row):
+    """Reject restricted records including unknown nonzero visibility flags."""
+    if not isinstance(row, dict):
+        return False
+    if any(
+        str(row.get(k, "")).strip().lower()
+        not in {"0", "0.0", "false", "no", "none", "", "否"}
+        for k in _DANGEROUS
+    ):
+        return False
+    return str(row.get("visibility", "")).strip().lower() in {
+        "",
+        "public",
+        "公开",
+        "all",
+    }
+
+
+def in_scope(row, school=16):
+    if not public_row(row):
+        return False
+    # A source already scoped by its list URL may omit the school on individual rows.
+    for key in ("school", "学校", "学校编号"):
+        if key not in row or row[key] in (None, ""):
+            continue
+        marker = str(row[key]).strip().casefold()
+        if school == 16 and marker in {"sufe", "上财", "上海财经大学", "上财校圈"}:
+            continue
+        if integer(marker) != school:
+            return False
+    return all(
+        integer(row[k]) == school
+        for k in ("school_id", "schoolId", "scId", "sc_id")
+        if k in row and row[k] is not None
     )
 
 
-def reply_texts(*objects):
+def reply_texts(*objects, school=16, pid=None):
     texts = []
     for obj in objects:
         for key in ("comments", "commentList", "comment_list", "replies", "replyList"):
@@ -126,7 +232,13 @@ def reply_texts(*objects):
             if not isinstance(rows, list):
                 continue
             for r in rows:
-                if not isinstance(r, dict) or not in_scope(r):
+                if not isinstance(r, dict) or not in_scope(r, school):
+                    continue
+                if pid is not None and any(
+                    integer(r[k]) != integer(pid)
+                    for k in ("post_id", "postId", "pId")
+                    if k in r
+                ):
                     continue
                 # Never interpret a display name or an author object as review text.
                 text = clean(r.get("content") or r.get("text") or r.get("comment"))
@@ -139,7 +251,7 @@ def parse_post(row, data=None):
     """Keep the original id/name/createtime/commentsum mapping, omit user fields."""
     pid = integer(row.get("id"))
     ts = timestamp(row.get("createtime", row.get("create_time")))
-    content = clean(row.get("name") or row.get("content"))
+    content = clean(row.get("content") or row.get("name"))
     if not pid or not ts or not content or not in_scope(row):
         return None
     return Post(
@@ -148,7 +260,7 @@ def parse_post(row, data=None):
         ts,
         comment_sum=integer(row.get("commentsum", row.get("comment_sum"))),
         zan_sum=integer(row.get("zansum", row.get("zan_sum"))),
-        replies=reply_texts(row, data or {}),
+        replies=reply_texts(row, data or {}, pid=pid),
     )
 
 
@@ -164,8 +276,16 @@ class Scan:
         keywords=DEFAULT_TERMS,
         now=None,
         full=False,
+        site_keyword="",
     ):
         self.previous = previous
+        if (
+            not isinstance(site_keyword, str)
+            or len(site_keyword) > 64
+            or any(ord(c) < 32 for c in site_keyword)
+        ):
+            raise Problem("站内关键词应为 64 字以内的单行文本。")
+        self.site_keyword = site_keyword.strip()
         self.pages, self.days, self.details = int(pages), int(days), int(details)
         if not (
             1 <= self.pages <= 30 and 1 <= self.days <= 365 and 0 <= self.details <= 20
@@ -190,7 +310,7 @@ class Scan:
                     "scId": 16,
                     "pageSize": 10,
                     "lastindex": cursor,
-                    "keyword": "",
+                    "keyword": self.site_keyword,
                     "freshKey": 0,
                 }
             )
@@ -206,6 +326,8 @@ class Scan:
         return True
 
     def import_data(self, data):
+        if not in_scope(data):
+            raise Problem("输入标记非上财或受限，已停止。")
         if "postDtl" in data and isinstance(data["postDtl"], dict):
             rows = [data["postDtl"]]
         elif isinstance(data.get("posts"), list):
@@ -225,6 +347,8 @@ class Scan:
         for _ in range(self.pages):
             cursors.add(cursor)
             data = yield self.page_url(cursor)
+            if not in_scope(data):
+                raise Problem("响应标记非上财或受限，已停止。")
             rows = data.get("posts")
             self.page_count += 1
             if not isinstance(rows, list):
@@ -252,6 +376,9 @@ class Scan:
                     self.detail_count += 1
                     detail = yield DETAIL + "?" + urlencode({"pId": pid, "nocache": -1})
                     if detail is not None:  # 404/410 on an individual item
+                        if not in_scope(detail):
+                            self.skipped += 1
+                            continue
                         item = detail.get("postDtl")
                         if not isinstance(item, dict) or integer(item.get("id")) != pid:
                             raise Problem("详情返回的帖子与列表不一致，已停止。")

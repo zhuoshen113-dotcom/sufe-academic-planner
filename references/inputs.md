@@ -23,6 +23,7 @@ python scripts/workflow.py --workspace "~/sufe-private/term" --scope all --fit -
 | 艺术修养 | 艺术修养清单.csv、arts.tsv | `--arts`，列名为课程编号、课程名称，编号六位 |
 | 锐评 | 教师评价.csv、ratings.csv | `--ratings`，[同课反馈](ratings.md)，更新时列表缓存于 ratings-cache |
 | 校圈摘记 | 校圈摘记.csv、notes.tsv | `--notes`，也可用 `--wechat` 或 `--refresh-posts` 联查本机摘记和 posts 目录 |
+| 校圈检索库 | campus 子目录 | 用 `search --input` 指定获准的文件，加 `--save` 后可用 `--campus` 联查。[模板](campus.template.csv)和[命令](dora.md) |
 | 已有课表快照 | snapshot.zip | `--snapshot`，只读取约定格式的两份 JSON，不解压执行，不采用快照中的培养计划 |
 
 ## 成绩与计划
@@ -50,6 +51,8 @@ python scripts/workflow.py --offerings examples/demo.csv --term 演示 --base 00
 python scripts/workflow.py --offerings examples/demo.csv --term 演示 --query "中微 MNY MNB" --wechat
 python scripts/workflow.py --workspace "~/sufe-private/term" --only teachers --query "课程名称" --refresh
 python scripts/workflow.py --only teachers --teacher "教师全名" --refresh-ratings
+python scripts/workflow.py search "中微 作业|考试" --workspace "~/sufe-private/term" --counts
+python scripts/workflow.py --workspace "~/sufe-private/term" --only teachers --query "课程名称" --campus
 python scripts/workflow.py doctor --online
 ```
 
