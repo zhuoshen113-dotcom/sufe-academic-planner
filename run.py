@@ -1,11 +1,16 @@
 """SUFE post updates. Python 3.10+, standard library only."""
 
 import argparse
+import re
+import socket
+import ssl
 import sys
 import time
+from fnmatch import fnmatchcase
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.robotparser import RobotFileParser
 
@@ -14,6 +19,55 @@ from doraspider.storage import load, save, summary
 
 AGENT = "DoraLatest/1.0"
 MAX_BODY = 2_000_000
+
+
+class AccessProblem(Problem):
+    """Expose only a controlled diagnostic and, when known, the HTTP status."""
+
+    def __init__(self, category, message, status=None):
+        super().__init__(message)
+        self.category = category
+        self.status = status
+
+
+def _http_problem(status, headers=None):
+    keys = {key.lower() for key in headers or ()}
+    if status == 407 or keys.intersection(
+        {"proxy-authenticate", "x-mitmproxy-blocked-reason", "x-squid-error"}
+    ):
+        return AccessProblem(
+            "proxy", f"代理返回 HTTP {status}，无法确认站点状态。", status
+        )
+    if status in (401, 403, 451):
+        return AccessProblem(
+            "http_denied",
+            f"收到 HTTP {status} 访问拒绝，可能来自站点或网关，已停止。",
+            status,
+        )
+    if status == 429:
+        return AccessProblem("rate_limited", "HTTP 429 限流，请稍后再试。", status)
+    if 300 <= status < 400:
+        return AccessProblem("redirect", f"HTTP {status} 跳转，未跟随。", status)
+    return AccessProblem("http_error", f"HTTP {status}，没有有效响应。", status)
+
+
+def _network_problem(exc):
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    tunnel = re.search(
+        r"Tunnel connection failed(?:: (\d{3}))?", str(reason), re.IGNORECASE
+    )
+    if tunnel:
+        status = int(tunnel[1]) if tunnel[1] else None
+        return AccessProblem(
+            "proxy", "代理未能建立 HTTPS 隧道，未收到目标站响应。", status
+        )
+    if isinstance(reason, ssl.SSLError):
+        return AccessProblem("tls", "TLS 连接或证书校验失败，已停止。")
+    if isinstance(reason, socket.gaierror):
+        return AccessProblem("dns", "域名解析失败，请检查当前网络。")
+    if isinstance(reason, TimeoutError):
+        return AccessProblem("timeout", "连接或读取超时，请稍后再试。")
+    return AccessProblem("connection", "连接或读取失败，请检查网络和服务状态。")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -27,6 +81,7 @@ class Client:
         self.last = None
         self.delay = 2.0
         self.policy = None
+        self.disallowed = []
 
     def read(self, url):
         if not url.startswith(HOST + "/"):
@@ -40,52 +95,98 @@ class Client:
         try:
             with self.open(req, timeout=15) as r:
                 if r.status != 200:
-                    raise Problem(f"HTTP {r.status}，没有有效响应。")
+                    raise _http_problem(r.status, r.headers)
                 body = r.read(MAX_BODY + 1)
         except HTTPError as exc:
             exc.close()
+            problem = _http_problem(exc.code, exc.headers)
+            if problem.category == "proxy":
+                raise problem from exc
             if exc.code in (404, 410) and (
                 url.endswith("/robots.txt") or url.startswith(DETAIL + "?")
             ):
                 return None
-            raise Problem(
-                f"HTTP {exc.code}，发生重定向、访问限制或站点错误，停止请求。"
-            ) from exc
+            raise problem from exc
         except (URLError, TimeoutError, OSError, HTTPException) as exc:
-            if "Tunnel connection failed" in str(exc):
-                raise Problem(
-                    "网络代理未能建立 HTTPS 连接，目标站没有返回 HTTP 内容。"
-                ) from exc
-            raise Problem(
-                f"连接、证书检查或读取失败（{type(exc).__name__}），请检查网络和服务状态。"
-            ) from exc
+            raise _network_problem(exc) from exc
         if len(body) > MAX_BODY:
-            raise Problem("响应超过 2 MB，已停止。")
+            raise AccessProblem("too_large", "响应超过 2 MB，已停止。")
         return body
 
     def check_policy(self):
+        self.policy = None
+        self.disallowed.clear()
         raw = self.read(HOST + "/robots.txt")
         policy = RobotFileParser()
         if raw is None:
             policy.parse([])
         else:
-            rules = raw.decode("utf-8-sig", errors="replace")
-            if rules.lstrip().startswith(("<", "{", "[")):
-                raise Problem("站点未返回正常的自动访问规则，停止请求。")
-            policy.parse(rules.splitlines())
+            try:
+                rules = raw.decode("utf-8-sig")
+                lines = [line.partition("#")[0].strip() for line in rules.splitlines()]
+                if any(lines) and (
+                    rules.lstrip().startswith(("<", "{", "["))
+                    or not any(
+                        re.match(r"user-agent\s*:\s*\S", line, re.IGNORECASE)
+                        for line in lines
+                    )
+                ):
+                    raise ValueError
+                policy.parse(rules.splitlines())
+            except ValueError as exc:
+                raise AccessProblem(
+                    "policy_invalid", "无法确认站点访问规则，已停止。"
+                ) from exc
+            # Older RobotFileParser versions miss '*' and '$' and use the first
+            # matching prefix. Conservatively respect applicable disallows as well.
+            applies = has_rule = False
+            for line in lines:
+                if not line:
+                    continue
+                key, _, value = line.partition(":")
+                key, value = key.strip().lower(), unquote(value.strip())
+                if key == "user-agent":
+                    if has_rule:
+                        applies = has_rule = False
+                    applies |= (
+                        value == "*" or value.lower() in AGENT.split("/")[0].lower()
+                    )
+                else:
+                    has_rule = True
+                    if applies and key == "disallow" and value:
+                        pattern = value[:-1] if value.endswith("$") else value + "*"
+                        self.disallowed.append(
+                            pattern.replace("[", "[[]").replace("?", "[?]")
+                        )
+                    if applies and key == "crawl-delay":
+                        if not re.fullmatch(r"\d+(?:\.\d+)?", value):
+                            raise AccessProblem(
+                                "policy_invalid", "无法确认请求间隔，已停止。"
+                            )
+                        self.delay = max(self.delay, float(value))
         rate = policy.request_rate(AGENT)
+        if rate and (not rate.requests or rate.seconds > 60 * rate.requests):
+            raise AccessProblem("policy_delay", "请求频率超出本工具支持范围，已停止。")
         self.delay = max(
             self.delay,
             policy.crawl_delay(AGENT) or 0,
             rate.seconds / rate.requests if rate and rate.requests else 0,
         )
         if self.delay > 60:
-            raise Problem("站点要求的请求间隔超过本工具支持范围，已停止。")
+            raise AccessProblem(
+                "policy_delay", "站点要求的请求间隔超过本工具支持范围，已停止。"
+            )
         self.policy = policy
 
     def fetch(self, url):
-        if self.policy is None or not self.policy.can_fetch(AGENT, url):
-            raise Problem("站点未允许访问该路径，已停止。")
+        if (
+            self.policy is None
+            or not self.policy.can_fetch(AGENT, url)
+            or any(
+                fnmatchcase(unquote(url[len(HOST) :]), rule) for rule in self.disallowed
+            )
+        ):
+            raise AccessProblem("policy_denied", "站点未允许访问该路径，已停止。")
         raw = self.read(url)
         return decode(raw) if raw is not None else None
 
@@ -164,10 +265,20 @@ def main(args=None):
     )
     opts = parser.parse_args(args)
     source = "demo" if opts.demo else "import" if opts.input else "online"
-    dest = opts.output or Path(
-        {"demo": "demo-output", "import": "import-output", "online": "output"}[source]
+    dest = (
+        opts.output
+        or Path.home()
+        / ".sufe-academic-planner"
+        / (
+            {"demo": "demo-output", "import": "import-output", "online": "output"}[
+                source
+            ]
+        )
     )
     try:
+        from scripts.localdata import private_dir
+
+        dest = private_dir(dest)
         scan = Scan(
             load(dest, source),
             opts.pages,

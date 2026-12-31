@@ -1,51 +1,57 @@
 # 上财学业与选课助手
 
-一个在 Codex 对话中使用的 Skill。支持按培养计划查毕业缺口、估算 GPA、试排课程，以及用课程名、班号或教师姓名首字母比较同课班次。不会提交选课或退课。
+在对话中核对毕业学分、估算 GPA、试排课表和比较同课教师。适用于不同年级和专业，按每个人提供的培养计划核对。没有培养计划也可以查课、比老师和算绩点。
 
-**适用范围**　毕业核对内置上海财经大学商学院 2024 级市场营销本科培养计划。其他专业可以使用课表和教师查询，毕业要求应根据本人年级与专业另行核实。这里的结果仅用于规划，学分认定和学位审查以学校为准。
+## 开始使用
 
-## 安装
+从仓库的 **Code → Download ZIP** 下载。解压后，找到直接包含 `SKILL.md` 和 `scripts` 的目录，将它命名为 `sufe-academic-planner`。保留整个目录，单独复制 Markdown 会缺少脚本和模板。
 
-下载仓库 ZIP 并解压，将含有 `SKILL.md` 的文件夹改名为 `sufe-academic-planner`，放进项目的 `.agents/skills/` 目录。也可以在目标项目根目录运行以下命令。
+- **Codex**　把上述目录放到项目的 `.agents/skills/` 下，打开新对话并输入 `$sufe-academic-planner`。
+- **WorkBuddy**　在「专家·技能·连接器 → 技能 → 添加技能」中上传技能包。若客户端要求 ZIP，使用仅包含该技能目录的压缩包。参考[技能安装说明](https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market)。脚本需要客户端允许执行本地 Python 和读取指定文件。
+- **命令行**　进入技能目录，使用 Python 3.10 或以上版本。离线功能只用标准库。Windows 可用 `py -3 -X utf8`，macOS 可用 `python3`。
 
-```sh
-git clone https://github.com/zhuoshen113-dotcom/sufe-academic-planner.git .agents/skills/sufe-academic-planner
-```
+先在对话里试一句，无需登录。
 
-在该项目打开一个新的 Codex 对话，输入下面任一句。运行脚本需要 Python 3.10 或更新版本，无需安装第三方依赖。
+> 用演示课表，假设已选 0001。比较中微的 MNY 和 MNB，满员也保留，再推荐一个时间合适的班。
 
-> $sufe-academic-planner 用示例课表比较中微 MNY 和 MNB，假设我已选 0001。满员班也保留。
-
-> $sufe-academic-planner 按我的成绩单和教务认定逐项核对毕业学分，把待出分课程和重修单独列出来。
-
-> $sufe-academic-planner 按我提供的全校开课表和已选班号，给两套不冲突的方案，优先补必修。
-
-## 一分钟试用
-
-在这个仓库目录运行下列命令。演示数据均为虚构，无需登录。
+演示中，0002 已满，单双周与 0001 错开。0003 有余量，但上课时间冲突。另一个班 0004 有余量且无已知冲突。也可以在命令行试跑。
 
 ```sh
-python scripts/workflow.py --offerings examples/demo.csv --term 演示 --as-of 示例 --base 0001 --only teachers --query "中微 MNY MNB"
+python scripts/workflow.py --plan examples/demo-plan.csv --offerings examples/demo.csv --term 演示 --base 0001 --query "中微 MNY MNB" --want ECONB1101
 ```
-
-预期结果如下。
-
-| 演示班号 | 教师 | 人数 | 与 0001 的关系 |
-| --- | --- | --- | --- |
-| 0002 | 模拟乙 MNY | 30/30 | 双周上课，与单周的 0001 错开。可作为满员备选 |
-| 0003 | 模拟丙 MNB | 21/30 | 在部分教学周的周一第 2 节冲突 |
 
 ## 换成自己的资料
 
-按需填写下列文件的副本。请把自己的文件保存在仓库外，保留班号前导零。
+在仓库外为每人、每个选课学期单独建一个私人目录。需要哪些功能就放入对应文件，文件名可用下表中的中文名。每次查询会重新读取，重复导出时按修改时间选择最新一份。培养计划和配置有多份时需明确指定。
 
-| 想做的事 | 准备什么 |
-| --- | --- |
-| 核对毕业和 GPA | [成绩模板](references/grades.template.csv) 和 [教务认定模板](references/profile.example.json) |
-| 查老师、试排课程 | [开课表模板](references/offerings.template.csv)，可参考[虚构示例](examples/demo.csv)。另提供个人已选班号 |
-| 核验校规 | [毕业、学位与选课说明](references/rules.md) |
-| 使用本地快照和校圈线索 | [输入格式及更新方式](references/inputs.md) |
+| 想做什么 | 所需资料 | 对话示例 |
+| --- | --- | --- |
+| 核对毕业要求 | [培养计划](references/plans.md)、成绩单、[教务认定](references/profile.example.json) | 对照我的执行计划，列出必修待核和各模块确认差额。 |
+| 估算绩点 | 成绩单，或教务累计 GPA 与计绩学分 | 把已出分和在修分开，估算下学期的绩点变化。 |
+| 选课与换班 | [全校任务、已选课程](references/exports.md)和目标学期 | 保留已选，按教学周找无冲突班次，给两个方案，满员班做备选。 |
+| 比较教师 | 开课表，或直接给教师全名 | 按课程和教师缩写比较班次，查锐评并标注人数和日期。 |
+| 复核变更 | 原课表和重新导出的已选明细 | 对照刚才的方案，看哪些班还没出现在新课表。 |
 
-公开版不含真实课表、成绩、教师评分、校内附件或校圈帖子。教学周、单双周和节次均参与冲突检查，考试安排、实时余量和选课资格须另查。脚本默认离线，明确运行校圈在线更新命令时才请求第三方站点。查询门户需要可用的授权会话，切勿将凭据写入仓库。校圈接口可能不可用，未取得的数据不能作为评价依据。
+```sh
+python scripts/workflow.py init --workspace "~/sufe-private/term"
+python scripts/workflow.py --workspace "~/sufe-private/term" --only audit
+python scripts/workflow.py --workspace "~/sufe-private/term" --term "目标学期" --scope all --fit --limit 0
+```
 
-本项目为非官方辅助工具。校圈字段及更新方式参考 [原主帖项目](https://github.com/Franctoryer/dora-sufe-report) 与 [后续列表实现](https://github.com/Franctoryer/dora-campus-guard)。离线测试可运行 `python -m unittest discover -s tests -v`。
+将路径和学期换成自己的内容。填好目录中的 `profile.json` 后可省去重复的学期参数。[输入与命令说明](references/inputs.md)列出了文件名、字段、数据来源和更多示例。
+
+## 登录与更新
+
+- [上财门户](references/portal.md)可用本机浏览器助手。本人完成登录和导出，脚本检查来源、表格类型及学期后导入。可选 `--remember` 复用个人电脑上的专用浏览器配置。会话过期时仍需本人验证。
+- [上财锐评](references/ratings.md)可在比较教师时用 `--refresh-ratings` 更新公开列表。只查询教师总评和样本数，同课反馈可另行导入。遇到同名或样本少时请核实。
+- [哆啦校圈](references/dora.md)可用 `doctor --online` 检查本机连接。Windows 可运行 `check-network.cmd`，macOS 可运行 `sh check-network.command`。加 `--refresh-posts` 时尝试读取允许公开访问的近期列表。无法访问时可用 `--wechat` 生成微信检索词，导入自己有权使用的匿名摘记。工具不接管微信账号，无法保证实时更新。
+
+选课变更只生成模拟清单，须本人在教务系统操作。毕业与学位认定以学校审核为准。请勿将个人资料、浏览器目录或校圈内容放进仓库、技能包或公开链接。运行环境如涉及云端模型，请先核对客户端的数据处理设置。
+
+## 验证与来源
+
+```sh
+python -m unittest discover -s tests
+```
+
+测试使用虚构材料和模拟响应。校圈数据格式参考 [dora-sufe-report](https://github.com/Franctoryer/dora-sufe-report) 和 [dora-campus-guard](https://github.com/Franctoryer/dora-campus-guard)。本项目为非官方规划工具。

@@ -2,9 +2,10 @@
 
 import re
 import unicodedata
+from bisect import bisect_right
 from itertools import combinations
 
-from audit import COHORT, TARGETS, identity, module, number, table
+from audit import ACTIVE, COHORT, TARGETS, identity, module, number, table
 
 from doraspider import search
 
@@ -40,6 +41,59 @@ def ids(value):
     return value
 
 
+def guess_initials(name):
+    """Approximate initials for GB2312 first-level characters. Never resolve identity."""
+    thresholds = (
+        -20319,
+        -20284,
+        -19776,
+        -19219,
+        -18711,
+        -18527,
+        -18240,
+        -17923,
+        -17418,
+        -16475,
+        -16213,
+        -15641,
+        -15166,
+        -14923,
+        -14915,
+        -14631,
+        -14150,
+        -14091,
+        -13319,
+        -12839,
+        -12557,
+        -11848,
+        -11056,
+    )
+    surname = {
+        "曾": "Z",
+        "单": "S",
+        "仇": "Q",
+        "区": "O",
+        "解": "X",
+        "查": "Z",
+        "乐": "Y",
+        "翟": "Z",
+        "尉": "Y",
+    }
+    result = ""
+    for pos, ch in enumerate(re.split("[（(]", name, maxsplit=1)[0].strip()):
+        if pos == 0 and ch in surname:
+            result += surname[ch]
+            continue
+        raw = ch.encode("gb2312", errors="ignore")
+        if len(raw) != 2:
+            return ""
+        point = int.from_bytes(raw, "big") - 65536
+        if not thresholds[0] <= point <= -10247:
+            return ""
+        result += "ABCDEFGHJKLMNOPQRSTWXYZ"[bisect_right(thresholds, point) - 1]
+    return result
+
+
 def import_term(path, term, as_of):
     if not term or not as_of:
         raise ValueError("更新开课表需提供 --term 和 --as-of")
@@ -69,6 +123,10 @@ def import_term(path, term, as_of):
             teachers[n] = dict(teachers.get(n, old))
             if initials:
                 teachers[n]["i"] = initials[j].upper()
+                teachers[n]["guessed"] = False
+            elif not teachers[n]["i"]:
+                teachers[n]["i"] = guess_initials(n)
+                teachers[n]["guessed"] = bool(teachers[n]["i"])
         groups[serial] = [r["课程代码"], r.get("性质", ""), r.get("教学班", "")]
         credit = number(r["学分"], "课程学分", 30)
         rows.append(
@@ -101,6 +159,11 @@ class Timetable:
     def __init__(self, opts, profile, passed, failed, pending):
         self.passed, self.failed, self.pending = passed, failed, pending
         self.direction = profile.get("direction")
+        self.class_filter = (
+            getattr(opts, "class_filter", None)
+            or profile.get("class_filter")
+            or ACTIVE.get("class_filter")
+        )
         self.custom = bool(opts.offerings)
         if self.custom:
             self.data, self.groups = import_term(opts.offerings, opts.term, opts.as_of)
@@ -144,7 +207,7 @@ class Timetable:
     def code(self, i):
         c = self.rows[i][0]
         raw = self.groups[i][0]
-        if c.startswith("GEHE1001（"):
+        if "（" in c and "（" in raw:
             return identity(raw)[0]
         return c
 
@@ -184,10 +247,10 @@ class Timetable:
         r = self.rows[i]
         tag = module(c, self.direction)
         raw, kind, group = self.groups[i]
-        num = re.search(r"[（(](\d{6})[）)]", raw)
+        num = identity(raw)[1]
         full = int(r[5]) >= int(r[6]) if r[5].isdigit() and r[6].isdigit() else None
         replace = next((x for x in selected if self.code(x) == c and x != i), None)
-        art = bool(num and num[1] in COHORT["art"]) if COHORT["art"] else None
+        art = bool(num and num in COHORT["art"]) if COHORT["art"] else None
         return {
             "班号": i,
             "课程": c,
@@ -232,6 +295,12 @@ class Timetable:
         return result
 
     def list_candidates(self, scope, fit, open_only):
+        if scope == "class" and not self.class_filter:
+            raise ValueError(
+                "请用 --class-filter 提供班级关键词，或导入含班级关键词的计划"
+            )
+        if scope == "plan" and not ACTIVE:
+            raise ValueError("按培养计划筛选需要先导入 --plan")
         if scope == "arts" and not COHORT["art"]:
             raise ValueError("未提供艺术修养清单，不能判断艺术课程归属")
         rows = []
@@ -243,7 +312,7 @@ class Timetable:
                 continue
             if scope == "plan" and not module(c, self.direction):
                 continue
-            if scope == "class" and "24市场营销" not in self.groups[i][2]:
+            if scope == "class" and self.class_filter not in self.groups[i][2]:
                 continue
             item = self.describe(i, self.selected)
             if scope == "arts" and not item["艺术清单"]:
@@ -268,9 +337,13 @@ class Timetable:
         )
 
     def compare(self, q):
+        if re.fullmatch("[0-9]{6}", q.strip()):
+            q = identity(q)[0]
         groups = search.query(q, data=self.data, index=self.index)
         for g in groups:
             for t in g["teachers"]:
+                if self.data["teachers"].get(t["name"], {}).get("guessed"):
+                    t["initials_note"] = "根据姓名估算，生僻字、多音字须复核"
                 for s in t["sections"]:
                     d = self.describe(s["id"], self.selected)
                     s.update(

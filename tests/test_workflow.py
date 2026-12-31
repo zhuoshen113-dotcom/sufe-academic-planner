@@ -49,7 +49,8 @@ class Workflow(unittest.TestCase):
         result = cli("--only", "audit")
         self.assertIsNone(result["学位绩点"]["当前GPA"])
         self.assertIsNone(result["模块差额合计"])
-        self.assertEqual(sum(m["要求"] for m in result["模块"].values()), 148)
+        self.assertFalse(result["模块"])
+        self.assertIsNone(result["培养计划"])
         self.assertEqual(result["重点课程"], {})
         self.assertIn("未提供开课表", cli("--query", "中微", fail=True))
 
@@ -80,8 +81,8 @@ class Workflow(unittest.TestCase):
             "课程代码,学分,成绩\nECONB1101,3,59\nECONB1101,3,85\nX,1,通过\nY,2,待出分\n",
             encoding="utf-8",
         )
-        r = cli("--only", "audit", "--grades", f)
-        self.assertEqual(r["模块"]["学科必修"]["按代码匹配"], 3)
+        r = cli("--only", "audit", "--plan", "examples/demo-plan.csv", "--grades", f)
+        self.assertEqual(r["模块"]["基础模块"]["按代码匹配"], 3)
         self.assertEqual(r["学位绩点"]["当前GPA"], 1.85)
         self.assertEqual(r["待出分或未识别"], ["Y"])
         self.assertIn("通过", cli(*DEMO, "--grades", f, "--add", "0002", fail=True))
@@ -90,11 +91,11 @@ class Workflow(unittest.TestCase):
         f = self.tmp / "profile.json"
         f.write_text(
             json.dumps(
-                {"gpa": 2.4, "weight": 100, "future": 20, "modules": {"general": 45}}
+                {"gpa": 2.4, "weight": 100, "future": 20, "modules": {"基础模块": 2}}
             )
         )
-        r = cli("--only", "audit", "--profile", f)
-        self.assertEqual(r["模块"]["通识教育"]["确认差额"], 22)
+        r = cli("--only", "audit", "--plan", "examples/demo-plan.csv", "--profile", f)
+        self.assertEqual(r["模块"]["基础模块"]["确认差额"], 3)
         self.assertEqual(r["学位绩点"]["假设未来均绩对应累计GPA"]["3"], 2.5)
         self.assertIsNone(r["模块差额合计"])
 

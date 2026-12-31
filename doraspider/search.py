@@ -16,7 +16,7 @@ def norm(value):
     s = unicodedata.normalize("NFKC", value).casefold()
     s = re.sub(r"(?<=[a-z])[.·\-](?=[a-z])", "", s)
     s = re.sub(r"(?<=[a-z])\.(?![a-z])", "", s)
-    return re.sub(r"(?<![a-z])li\s+tao(?![a-z])", "litao", s)
+    return s
 
 
 def key(value):

@@ -1,31 +1,22 @@
 """Local SUFE credit audit. Never infer a missing course from a missing row."""
 
-import csv
 import json
 import re
 import unicodedata
 from collections import Counter
-from math import isfinite
 from pathlib import Path
+
+if __package__:
+    from . import plans
+else:
+    import plans
+
+table = plans.table
+number = plans.number
 
 COHORT = json.loads(
     (Path(__file__).resolve().parents[1] / "references/cohort.json").read_text("utf8")
 )
-PLAN = COHORT["plan"]
-NUMBERS = {v[3]: c for c, v in PLAN.items()}
-TARGETS = {
-    "general": ("通识教育", 67),
-    "common": ("学科必修", 18),
-    "commonOpt": ("学科选修", 9),
-    "major": ("专业必修", 10),
-    "majorOpt": ("专业选修", 12),
-    "track": ("个性化培养", 9),
-    "army": ("军训", 2),
-    "sport": ("体育锻炼", 1),
-    "practice": ("实践教育", 12),
-    "paper": ("毕业论文", 4),
-    "intern": ("毕业实习", 4),
-}
 SCALE = [
     (90, "A", 4),
     (85, "A-", 3.7),
@@ -41,57 +32,70 @@ SCALE = [
 LETTERS = {letter: gp for _, letter, gp in SCALE}
 
 
-def table(path):
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        sep = "\t" if "\t" in f.readline() else ","
-        f.seek(0)
-        reader = csv.DictReader(f, delimiter=sep, strict=True)
-        titles = [h.strip() for h in reader.fieldnames or []]
-        if not titles or len(set(titles)) != len(titles):
-            raise ValueError("缺少表头或列名重复")
-        for idx, row in enumerate(reader, 2):
-            if None in row or None in row.values():
-                raise ValueError(f"第 {idx} 行列数与表头不一致")
-            yield idx, {k.strip(): v.strip() for k, v in row.items()}
+# Keep shared mappings stable for timetable.py, which imports these by name.
+PLAN = COHORT["plan"]
+NUMBERS = {}
+TARGETS = {}
+DIRECTIONS = {}
+REQUIRED = set()
+ACTIVE = {}
 
 
-def number(value, field, limit=300):
-    try:
-        n = float(value)
-        if isinstance(value, bool) or not isfinite(n) or not 0 <= n <= limit:
-            raise ValueError
-    except (TypeError, ValueError):
-        raise ValueError(f"{field} 应为 0 至 {limit} 的数值") from None
-    return n
+def clear_plan():
+    """Disable curriculum assumptions for stand-alone course/teacher searches."""
+    for mapping in (PLAN, NUMBERS, TARGETS, DIRECTIONS, REQUIRED, ACTIVE):
+        mapping.clear()
+
+
+def configure_plan(plan_path=None, cohort=None, major=None):
+    """Clear any previous plan, then activate only a plan supplied by the user."""
+    clear_plan()
+    if plan_path is None:
+        return {}
+    meta, targets, rows, directions, required = plans.read_plan(plan_path)
+    if (cohort is not None and plans.year(cohort) != meta["cohort"]) or (
+        major is not None
+        and (not isinstance(major, str) or major.strip() != meta["major"])
+    ):
+        raise ValueError(
+            f"当前计划仅适用于 {meta['cohort']} 级{meta['major']}，请用 --plan 提供与所选年级、专业一致的培养计划"
+        )
+    ACTIVE.update(meta)
+    PLAN.update(rows)
+    TARGETS.update(targets)
+    DIRECTIONS.update(directions)
+    REQUIRED.update(required)
+    NUMBERS.update({row[3]: c for c, row in PLAN.items() if row[3]})
+    return meta
 
 
 def identity(value):
-    raw = unicodedata.normalize("NFKC", value).strip().upper()
-    m = re.fullmatch(r"([A-Z0-9_-]+)(?:\s*\((\d+)\))?", raw)
-    if not m:
-        raise ValueError("课程代码无效")
-    code, num = m.groups()
-    if code in NUMBERS:
-        return NUMBERS[code], code
-    if num and code in PLAN and PLAN[code][3] != num:
-        return f"{code}（{num}）", num
-    return code, num or (PLAN[code][3] if code in PLAN else code)
+    raw, num = plans.split_code(value)
+    code = NUMBERS.get(raw, raw)
+    expected = PLAN[code][3] if code in PLAN else None
+    if num and ((expected and expected != num) or NUMBERS.get(num, code) != code):
+        return f"{raw}（{num}）", num
+    return code, num or expected or raw
 
 
 def module(code, direction):
-    if code not in PLAN:
+    if code not in PLAN or (code in DIRECTIONS and DIRECTIONS[code] != direction):
         return None
-    tag = PLAN[code][2]
-    if tag in ("advanced", "venture"):
-        return "track" if direction == tag else None
-    return tag
+    return PLAN[code][2]
 
 
 def read_grade(row, i):
     def get(*keys):
         return next((row[k] for k in keys if row.get(k)), "")
 
-    code, num = identity(get("课程代码", "课程号", "课程编码", "code"))
+    raw = get("课程代码", "课程号", "课程编码", "code")
+    serial = get("课程编号")
+    if raw and serial:
+        code, embedded = plans.split_code(raw)
+        if embedded and embedded != serial:
+            raise ValueError(f"第 {i} 行课程代码与课程编号不一致")
+        raw = f"{code}（{serial}）"
+    code, num = identity(raw or serial)
     credit = number(get("学分", "课程学分", "credits"), f"第 {i} 行学分", 30)
     raw = unicodedata.normalize(
         "NFKC", get("成绩", "总评成绩", "最终成绩", "分数", "总评", "score")
@@ -197,11 +201,17 @@ def forecast(data, weight, points):
 
 def audit(grades, profile):
     direction = profile.get("direction")
-    if direction not in (None, "advanced", "venture"):
-        raise ValueError("direction 应为 advanced 或 venture，未核实请留空或填 null")
-    approved = profile.get("modules", {})
-    if not isinstance(approved, dict) or set(approved) - set(TARGETS):
-        raise ValueError("请核对 modules 的模块键名")
+    choices = sorted(set(DIRECTIONS.values()))
+    if ACTIVE and direction is not None and direction not in choices:
+        raise ValueError(
+            "direction 不在当前计划中，未核实请填 null。"
+            + ("可选方向为 " + "、".join(choices) if choices else "")
+        )
+    approved = profile.get("modules", {}) if ACTIVE else {}
+    if not isinstance(approved, dict) or any(
+        tag not in TARGETS and value is not None for tag, value in approved.items()
+    ):
+        raise ValueError("请核对 modules 的模块键名。导入计划时须使用计划中的模块名称")
     passed = {}
     failed = set()
     pending = set()
@@ -230,7 +240,7 @@ def audit(grades, profile):
         tag = module(c, direction)
         if tag and w == PLAN[c][1]:
             matched[tag] += w
-        else:
+        elif ACTIVE:
             manual.append(c)
         if num in COHORT["art"]:
             art += w
@@ -255,11 +265,25 @@ def audit(grades, profile):
         return "待核"
 
     gaps = [m["确认差额"] for m in rows.values()]
+    reminders = []
+    if ACTIVE:
+        reminders.append(
+            "仅核对导入计划中列出的模块和课程，另核特殊认定、替代课和实践环节。试排不抵扣缺口。"
+        )
+    else:
+        reminders.append(
+            "未提供培养计划，仅核对成绩和绩点。用 --plan 导入本人适用的计划后可核对模块和必修课。"
+        )
+    if choices and not direction:
+        reminders.append("未确认培养方向，方向专属课程暂不计入。")
     result = {
+        "培养计划": dict(ACTIVE) if ACTIVE else None,
+        "可选方向": choices,
+        "模块目标合计": sum(m["要求"] for m in rows.values()) if rows else None,
         "明细条数": len(records),
         "已通过去重门数": len(passed) if records else None,
         "模块": rows,
-        "模块差额合计": sum(gaps) if None not in gaps else None,
+        "模块差额合计": sum(gaps) if gaps and None not in gaps else None,
         "学位绩点": forecast(profile, weight, points),
         "重点课程": {
             c + " " + PLAN[c][0]: state(c) for c in sorted(failed) if c in PLAN
@@ -268,16 +292,16 @@ def audit(grades, profile):
         "待出分或未识别": sorted(pending),
         "未见通过的挂科记录": sorted(failed),
         "艺术清单匹配学分": art if records and COHORT["art"] else None,
-        "提醒": [
-            "通识小计之和 65 与目标 67 不符",
-            "专业必修四门合计 11 与小计 10 不符，四门逐门核",
-            "另核外语、通识限选分布、艺术、方向、第二课堂、实习与论文。试排不抵扣缺口。",
-        ],
+        "提醒": reminders,
     }
-    if records:
-        result["逐门核对"] = {
-            c + " " + r[0]: state(c)
-            for c, r in PLAN.items()
-            if r[2] in ("general", "common", "major") or c in passed
-        }
+    result["逐门核对"] = {
+        c + " " + r[0]: state(c)
+        for c, r in PLAN.items()
+        if (c in REQUIRED and module(c, direction)) or c in passed
+    }
+    result["必修待核"] = [
+        c
+        for c in PLAN
+        if c in REQUIRED and module(c, direction) and (c not in passed or c in manual)
+    ]
     return result, set(passed), failed - pending, pending
