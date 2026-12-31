@@ -1,0 +1,19 @@
+{
+  "direction": null,
+  "gpa": null,
+  "weight": null,
+  "future": null,
+  "modules": {
+    "general": null,
+    "common": null,
+    "commonOpt": null,
+    "major": null,
+    "majorOpt": null,
+    "track": null,
+    "army": null,
+    "sport": null,
+    "practice": null,
+    "paper": null,
+    "intern": null
+  }
+}

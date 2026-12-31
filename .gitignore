@@ -1,0 +1,26 @@
+# Local data and post reports
+private/
+output/
+import-output/
+demo-output/
+*.json
+!references/cohort.json
+!references/profile.example.json
+!doraspider/catalog.json
+*.csv
+!references/*.template.csv
+!examples/demo.csv
+*.tsv
+*.xlsx
+*.xls
+*.zip
+*.pdf
+*.sqlite*
+.env*
+*.pem
+*.key
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.DS_Store
